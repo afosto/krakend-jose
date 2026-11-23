@@ -14,8 +14,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"runtime"
-	"sync"
 	"time"
 
 	auth0 "github.com/auth0-community/go-auth0"
@@ -41,10 +39,6 @@ type SecretProviderConfig struct {
 var (
 	ErrInsecureJWKSource = errors.New("JWK client is using an insecure connection to the JWK service")
 	ErrPinnedKeyNotFound = errors.New("JWK client did not find a pinned key")
-
-	cacheWorkers   = runtime.GOMAXPROCS(-1)
-	cacheSemaphore = make(chan struct{}, cacheWorkers)
-	cacheOnce      = new(sync.Once)
 )
 
 func SecretProvider(cfg SecretProviderConfig, te auth0.RequestTokenExtractor) (*JWKClient, error) {
@@ -60,33 +54,11 @@ func SecretProvider(cfg SecretProviderConfig, te auth0.RequestTokenExtractor) (*
 		return newLocalSecretProvider(opts, cfg, te)
 	}
 
-	var cacheDuration time.Duration
-	cacheDuration = time.Duration(cfg.CacheDuration) * time.Second
-	// Set default duration to 15 minute
-	if cacheDuration == 0 {
-		cacheDuration = 15 * time.Minute
-	}
-
-	// init the semaphore
-	cacheOnce.Do(func() {
-		for i := 0; i < cacheWorkers; i++ {
-			cacheSemaphore <- struct{}{}
-		}
-	})
-
-	client := NewJWKClientWithCache(
-		opts,
-		te,
-		NewGlobalMemoryKeyCacher(cacheDuration, auth0.MaxCacheSizeNoCheck, opts.KeyIdentifyStrategy),
-	)
-
-	// request an unexistent key in order to cache all the actual ones
-	<-cacheSemaphore
-	go func() {
-		client.GetKey("unknown")
-		cacheSemaphore <- struct{}{}
-	}()
-
+	// Every endpoint with the same JWK set shares its keys, which are refreshed in
+	// the background, so a request does not download the set unless its key id is
+	// unknown.
+	client := NewJWKClientWithCache(opts, te, nil)
+	client.keySet = getSharedKeySet(cfg, opts.Client)
 	return client, nil
 }
 
@@ -190,6 +162,9 @@ func newJWKClientOptions(cfg SecretProviderConfig) (JWKClientOptions, error) {
 			URI: cfg.URI,
 			Client: &http.Client{
 				Transport: transport,
+				// Also bounds the downloads of a key set without cache, which do not
+				// go through sharedKeySet.
+				Timeout: jwkFetchTimeout,
 			},
 		},
 		KeyIdentifyStrategy: cfg.KeyIdentifyStrategy,

@@ -14,7 +14,22 @@ import (
 	"github.com/luraproject/lura/v2/logging"
 	"github.com/luraproject/lura/v2/proxy"
 	ginlura "github.com/luraproject/lura/v2/router/gin"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"gopkg.in/square/go-jose.v2/jwt"
+)
+
+const (
+	tracerName = "github.com/krakendio/krakend-jose/v2/gin"
+
+	// parentSpanKey is the gin context key under which krakend-opentelemetry puts
+	// the span of the request (its ContextKey).
+	parentSpanKey = "opentelemetry-request-span"
+
+	// StatusClientClosedRequest is the status nginx logs for a client that closed
+	// the connection before the response.
+	StatusClientClosedRequest = 499
 )
 
 func HandlerFactory(hf ginlura.HandlerFactory, logger logging.Logger, rejecterF krakendjose.RejecterFactory) ginlura.HandlerFactory {
@@ -125,50 +140,65 @@ func TokenSignatureValidator(hf ginlura.HandlerFactory, logger logging.Logger, r
 		}
 
 		paramExtractor := extractRequiredJWTClaims(cfg)
+		tracer := otel.GetTracerProvider().Tracer(tracerName)
+		spanName := "jwt - " + cfg.Endpoint
 
 		return func(c *gin.Context) {
-			token, err := validator.ValidateRequest(c.Request)
-			if err != nil {
+			ctx := c.Request.Context()
+			if parent, ok := c.Value(parentSpanKey).(trace.Span); ok {
+				ctx = trace.ContextWithSpan(ctx, parent)
+			}
+			ctx, span := tracer.Start(ctx, spanName)
+			req := c.Request.WithContext(ctx)
+
+			reject := func(status int, msg string, err error) {
 				if scfg.OperationDebug {
-					logger.Error(logPrefix, "Unable to validate the token:", err.Error())
+					if err != nil {
+						logger.Error(logPrefix, msg, err.Error())
+					} else {
+						logger.Error(logPrefix, msg)
+					}
 				}
-				c.AbortWithStatus(http.StatusUnauthorized)
+				span.SetStatus(codes.Error, msg)
+				span.End()
+				c.AbortWithStatus(status)
+			}
+
+			token, err := validator.ValidateRequest(req)
+			if err != nil {
+				reject(http.StatusUnauthorized, "Unable to validate the token:", err)
 				return
 			}
 
 			claims := map[string]interface{}{}
-			err = validator.Claims(c.Request, token, &claims)
-			if err != nil {
-				if scfg.OperationDebug {
-					logger.Error(logPrefix, "Token sent by client is invalid:", err.Error())
-				}
-				c.AbortWithStatus(http.StatusUnauthorized)
+			if err := validator.Claims(req, token, &claims); err != nil {
+				reject(http.StatusUnauthorized, "Token sent by client is invalid:", err)
 				return
 			}
 
 			if rejecter.Reject(claims) {
-				if scfg.OperationDebug {
-					logger.Error(logPrefix, "Token sent by client rejected")
-				}
-				c.AbortWithStatus(http.StatusUnauthorized)
+				reject(http.StatusUnauthorized, "Token sent by client rejected", nil)
 				return
 			}
 
 			if !aclCheck(scfg.RolesKey, claims, scfg.Roles) {
-				if scfg.OperationDebug {
-					logger.Error(logPrefix, "Token sent by client does not have sufficient roles")
-				}
-				c.AbortWithStatus(http.StatusForbidden)
+				reject(http.StatusForbidden, "Token sent by client does not have sufficient roles", nil)
 				return
 			}
 
 			if !scopesMatcher(scfg.ScopesKey, claims, scfg.Scopes) {
-				if scfg.OperationDebug {
-					logger.Error(logPrefix, "Token sent by client does not have the required scopes")
-				}
-				c.AbortWithStatus(http.StatusForbidden)
+				reject(http.StatusForbidden, "Token sent by client does not have the required scopes", nil)
 				return
 			}
+
+			// The endpoint handler of lura does not see that the client went away, so
+			// a request that waited here would still reach the backend after its
+			// caller gave up, and run a mutation nobody gets the answer of.
+			if err := c.Request.Context().Err(); err != nil {
+				reject(StatusClientClosedRequest, "Client went away:", err)
+				return
+			}
+			span.End()
 
 			propagateHeaders(cfg, scfg.PropagateClaimsToHeader, claims, c, logger)
 
