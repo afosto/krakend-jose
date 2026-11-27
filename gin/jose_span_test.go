@@ -118,22 +118,26 @@ func TestTokenSignatureValidator_sharedKeySet(t *testing.T) {
 			engine.ServeHTTP(w, req)
 
 			if w.Code != tc.want {
-				t.Fatalf("status = %d, want %d", w.Code, tc.want)
+				t.Errorf("status = %d, want %d", w.Code, tc.want)
+				return
 			}
 			if (backendCalls == 1) != tc.backend {
-				t.Fatalf("backend calls = %d, want backend called: %t", backendCalls, tc.backend)
+				t.Errorf("backend calls = %d, want backend called: %t", backendCalls, tc.backend)
+				return
 			}
 
 			spans := recorder.Ended()[before:]
 			if len(spans) != 2 {
-				t.Fatalf("got %d spans, want the jwt and the router span", len(spans))
+				t.Errorf("got %d spans, want the jwt and the router span", len(spans))
+				return
 			}
 			jwtSpan, router := spans[0], spans[1]
 			if jwtSpan.Name() != "jwt - /orders/:id" {
-				t.Fatalf("span name = %q", jwtSpan.Name())
+				t.Errorf("span name = %q", jwtSpan.Name())
+				return
 			}
 			if jwtSpan.Parent().SpanID() != router.SpanContext().SpanID() {
-				t.Fatal("the jwt span is not a child of the router span")
+				t.Error("the jwt span is not a child of the router span")
 			}
 		})
 	}

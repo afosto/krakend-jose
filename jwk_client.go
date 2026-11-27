@@ -65,8 +65,7 @@ type JWKClient struct {
 	*auth0.JWKClient
 	extractor     auth0.RequestTokenExtractor
 	tokenIDGetter TokenIDGetter
-	// keySet, when set, holds the keys instead of the key cacher of the embedded
-	// client.
+	// keySet replaces the key cacher of the embedded client when set
 	keySet *sharedKeySet
 }
 
@@ -98,7 +97,7 @@ func (j *JWKClient) GetSecret(r *http.Request) (interface{}, error) {
 	return j.JWKClient.GetKey(keyID)
 }
 
-// GetKey returns the key with the provided ID.
+// GetKey returns the key associated with the provided ID.
 func (j *JWKClient) GetKey(ID string) (jose.JSONWebKey, error) {
 	if j.keySet != nil {
 		return j.keySet.Key(context.Background(), ID)

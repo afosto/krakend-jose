@@ -15,20 +15,14 @@ import (
 	"github.com/luraproject/lura/v2/proxy"
 	ginlura "github.com/luraproject/lura/v2/router/gin"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"gopkg.in/square/go-jose.v2/jwt"
 )
 
 const (
-	tracerName = "github.com/krakendio/krakend-jose/v2/gin"
-
-	// parentSpanKey is the gin context key under which krakend-opentelemetry puts
-	// the span of the request (its ContextKey).
+	// parentSpanKey is the gin context key of the request span set by krakend-opentelemetry
 	parentSpanKey = "opentelemetry-request-span"
-
-	// StatusClientClosedRequest is the status nginx logs for a client that closed
-	// the connection before the response.
+	// StatusClientClosedRequest is the status for a client that went away before the response
 	StatusClientClosedRequest = 499
 )
 
@@ -140,62 +134,71 @@ func TokenSignatureValidator(hf ginlura.HandlerFactory, logger logging.Logger, r
 		}
 
 		paramExtractor := extractRequiredJWTClaims(cfg)
-		tracer := otel.GetTracerProvider().Tracer(tracerName)
-		spanName := "jwt - " + cfg.Endpoint
+		tracer := otel.Tracer("github.com/krakendio/krakend-jose/v2/gin")
 
 		return func(c *gin.Context) {
 			ctx := c.Request.Context()
 			if parent, ok := c.Value(parentSpanKey).(trace.Span); ok {
 				ctx = trace.ContextWithSpan(ctx, parent)
 			}
-			ctx, span := tracer.Start(ctx, spanName)
+			ctx, span := tracer.Start(ctx, "jwt - "+cfg.Endpoint)
 			req := c.Request.WithContext(ctx)
-
-			reject := func(status int, msg string, err error) {
-				if scfg.OperationDebug {
-					if err != nil {
-						logger.Error(logPrefix, msg, err.Error())
-					} else {
-						logger.Error(logPrefix, msg)
-					}
-				}
-				span.SetStatus(codes.Error, msg)
-				span.End()
-				c.AbortWithStatus(status)
-			}
 
 			token, err := validator.ValidateRequest(req)
 			if err != nil {
-				reject(http.StatusUnauthorized, "Unable to validate the token:", err)
+				if scfg.OperationDebug {
+					logger.Error(logPrefix, "Unable to validate the token:", err.Error())
+				}
+				span.End()
+				c.AbortWithStatus(http.StatusUnauthorized)
 				return
 			}
 
 			claims := map[string]interface{}{}
-			if err := validator.Claims(req, token, &claims); err != nil {
-				reject(http.StatusUnauthorized, "Token sent by client is invalid:", err)
+			err = validator.Claims(req, token, &claims)
+			if err != nil {
+				if scfg.OperationDebug {
+					logger.Error(logPrefix, "Token sent by client is invalid:", err.Error())
+				}
+				span.End()
+				c.AbortWithStatus(http.StatusUnauthorized)
 				return
 			}
 
 			if rejecter.Reject(claims) {
-				reject(http.StatusUnauthorized, "Token sent by client rejected", nil)
+				if scfg.OperationDebug {
+					logger.Error(logPrefix, "Token sent by client rejected")
+				}
+				span.End()
+				c.AbortWithStatus(http.StatusUnauthorized)
 				return
 			}
 
 			if !aclCheck(scfg.RolesKey, claims, scfg.Roles) {
-				reject(http.StatusForbidden, "Token sent by client does not have sufficient roles", nil)
+				if scfg.OperationDebug {
+					logger.Error(logPrefix, "Token sent by client does not have sufficient roles")
+				}
+				span.End()
+				c.AbortWithStatus(http.StatusForbidden)
 				return
 			}
 
 			if !scopesMatcher(scfg.ScopesKey, claims, scfg.Scopes) {
-				reject(http.StatusForbidden, "Token sent by client does not have the required scopes", nil)
+				if scfg.OperationDebug {
+					logger.Error(logPrefix, "Token sent by client does not have the required scopes")
+				}
+				span.End()
+				c.AbortWithStatus(http.StatusForbidden)
 				return
 			}
 
-			// The endpoint handler of lura does not see that the client went away, so
-			// a request that waited here would still reach the backend after its
-			// caller gave up, and run a mutation nobody gets the answer of.
+			// lura does not stop a request whose client went away, so it would still reach the backend
 			if err := c.Request.Context().Err(); err != nil {
-				reject(StatusClientClosedRequest, "Client went away:", err)
+				if scfg.OperationDebug {
+					logger.Error(logPrefix, "Client went away:", err.Error())
+				}
+				span.End()
+				c.AbortWithStatus(StatusClientClosedRequest)
 				return
 			}
 			span.End()

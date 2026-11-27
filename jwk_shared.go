@@ -1,31 +1,24 @@
 package jose
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/auth0-community/go-auth0"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	jose "gopkg.in/square/go-jose.v2"
 )
 
 const (
-	// defaultJWKCacheDuration is how often a shared key set is downloaded again when
-	// the config sets no cache_duration.
 	defaultJWKCacheDuration = 15 * time.Minute
-	// jwkFetchTimeout bounds one download of a key set: connecting, the TLS
-	// handshake and reading the body.
-	jwkFetchTimeout = 5 * time.Second
-	// jwkMinRefetchInterval is the least time between two downloads for a key id
-	// that is not in the set, so such tokens do not download the set on every
-	// request.
+	jwkFetchTimeout         = 5 * time.Second
+	// jwkMinRefetchInterval limits the downloads for key ids that are not in the set
 	jwkMinRefetchInterval = time.Second
 )
 
@@ -34,14 +27,9 @@ var (
 	sharedKeySets   = map[string]*sharedKeySet{}
 )
 
-// sharedKeySet holds the keys of one JWK set URL for every endpoint that
-// validates against it.
-//
-// The keys are downloaded once when the first endpoint is built and then again
-// in the background every cache duration. A download that fails keeps the keys
-// that are there. A request only waits for a download when its key id is not in
-// the set, and then shares that download with every other request that needs
-// it, for at most fetchTimeout.
+// sharedKeySet holds the keys of a JWK set for all the endpoints using it. The keys are
+// refreshed in the background, a failed refresh keeps the current ones, and only a request
+// with an unknown key id waits for a download, shared with the other requests waiting for it.
 type sharedKeySet struct {
 	uri                string
 	client             *http.Client
@@ -51,56 +39,41 @@ type sharedKeySet struct {
 
 	mu          sync.RWMutex
 	keys        map[string]jose.JSONWebKey
+	lastErr     error
 	attemptedAt time.Time
-	// inflight is closed when the running download is done, nil when none runs.
+	// inflight is closed when the running download is done
 	inflight chan struct{}
-	lastErr  error
 }
 
-// getSharedKeySet returns the key set of this config, and creates and downloads
-// it the first time. Configs that only differ in how the JWK set is fetched or
-// read get a set of their own.
 func getSharedKeySet(cfg SecretProviderConfig, client *http.Client) *sharedKeySet {
-	refresh := time.Duration(cfg.CacheDuration) * time.Second
-	if refresh <= 0 {
-		refresh = defaultJWKCacheDuration
-	}
-	id := fmt.Sprintf("%s|%s|%t|%s|%x|%v|%s", cfg.URI, cfg.KeyIdentifyStrategy, cfg.AllowInsecure, cfg.LocalCA, cfg.Fingerprints, cfg.Cs, refresh)
+	id := fmt.Sprintf("%s|%s|%t|%s|%x|%v", cfg.URI, cfg.KeyIdentifyStrategy, cfg.AllowInsecure, cfg.LocalCA, cfg.Fingerprints, cfg.Cs)
 
 	sharedKeySetsMu.Lock()
 	defer sharedKeySetsMu.Unlock()
 	if s, ok := sharedKeySets[id]; ok {
 		return s
 	}
-	s := newSharedKeySet(cfg.URI, client, cfg.KeyIdentifyStrategy)
-	s.refresh()
-	go s.refreshEvery(refresh)
-	sharedKeySets[id] = s
-	return s
-}
 
-func newSharedKeySet(uri string, client *http.Client, keyIdentifyStrategy string) *sharedKeySet {
-	return &sharedKeySet{
-		uri:                uri,
+	s := &sharedKeySet{
+		uri:                cfg.URI,
 		client:             client,
-		keyIDGetter:        KeyIDGetterFactory(keyIdentifyStrategy),
+		keyIDGetter:        KeyIDGetterFactory(cfg.KeyIdentifyStrategy),
 		fetchTimeout:       jwkFetchTimeout,
 		minRefetchInterval: jwkMinRefetchInterval,
 		keys:               map[string]jose.JSONWebKey{},
 	}
+	s.refresh()
+	go func() {
+		for range time.Tick(defaultJWKCacheDuration) {
+			<-s.download()
+		}
+	}()
+	sharedKeySets[id] = s
+	return s
 }
 
-func (s *sharedKeySet) refreshEvery(d time.Duration) {
-	t := time.NewTicker(d)
-	defer t.Stop()
-	for range t.C {
-		<-s.download()
-	}
-}
-
-// Key returns the key with this id. It only waits for a download when the id is
-// not in the set, and then no longer than ctx allows. When it waited, the span
-// in ctx gets a "jwks download" event.
+// Key returns the key with the given id. It only waits for a download when the id is not in
+// the set, and no longer than ctx allows.
 func (s *sharedKeySet) Key(ctx context.Context, keyID string) (jose.JSONWebKey, error) {
 	s.mu.RLock()
 	key, ok := s.keys[keyID]
@@ -131,17 +104,16 @@ func (s *sharedKeySet) Key(ctx context.Context, keyID string) (jose.JSONWebKey, 
 		attribute.Bool("error", err != nil),
 	))
 
-	if !ok {
-		if err != nil {
-			return jose.JSONWebKey{}, err
-		}
-		return jose.JSONWebKey{}, ErrNoKeyFound
+	if ok {
+		return key, nil
 	}
-	return key, nil
+	if err != nil {
+		return jose.JSONWebKey{}, err
+	}
+	return jose.JSONWebKey{}, ErrNoKeyFound
 }
 
-// download starts a download of the key set unless one is running, and returns a
-// channel that is closed when it is done.
+// download starts a refresh unless one is running and returns a channel closed when it is done
 func (s *sharedKeySet) download() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -158,55 +130,46 @@ func (s *sharedKeySet) download() <-chan struct{} {
 	return done
 }
 
-// refresh downloads the key set and replaces the keys with it. It does not use
-// the context of a request: the download is shared, and one caller that gives up
-// must not cancel it for the others.
+// refresh downloads the key set and replaces the cached keys if it succeeds. The download is
+// shared, so it does not use the context of a request.
 func (s *sharedKeySet) refresh() {
-	keys, err := s.fetch()
+	var (
+		jwks auth0.JWKS
+		err  error
+	)
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.inflight = nil
+		s.attemptedAt = time.Now()
+		s.lastErr = err
+		if err != nil {
+			return
+		}
+		s.keys = make(map[string]jose.JSONWebKey, len(jwks.Keys))
+		for i := range jwks.Keys {
+			s.keys[s.keyIDGetter.Get(&jwks.Keys[i])] = jwks.Keys[i]
+		}
+	}()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.inflight = nil
-	s.attemptedAt = time.Now()
-	s.lastErr = err
-	if err != nil {
-		return
-	}
-	s.keys = keys
-}
-
-func (s *sharedKeySet) fetch() (map[string]jose.JSONWebKey, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.fetchTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.uri, new(bytes.Buffer))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.uri, nil)
 	if err != nil {
-		return nil, err
+		return
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, err
+		return
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("JWK set %s: status %d", s.uri, resp.StatusCode)
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		err = auth0.ErrInvalidContentType
+		return
 	}
-	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
-		return nil, fmt.Errorf("JWK set %s: content type %q", s.uri, ct)
+	if err = json.NewDecoder(resp.Body).Decode(&jwks); err == nil && len(jwks.Keys) == 0 {
+		err = ErrNoKeyFound
 	}
-
-	var set jose.JSONWebKeySet
-	if err := json.NewDecoder(resp.Body).Decode(&set); err != nil {
-		return nil, fmt.Errorf("JWK set %s: %w", s.uri, err)
-	}
-	if len(set.Keys) == 0 {
-		return nil, errors.New("JWK set " + s.uri + ": no keys")
-	}
-
-	keys := make(map[string]jose.JSONWebKey, len(set.Keys))
-	for i := range set.Keys {
-		keys[s.keyIDGetter.Get(&set.Keys[i])] = set.Keys[i]
-	}
-	return keys, nil
 }

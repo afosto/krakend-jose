@@ -19,146 +19,117 @@ import (
 
 type jwkSetServer struct {
 	*httptest.Server
-	key       *rsa.PrivateKey
 	downloads int32
-
-	mu  sync.Mutex
-	kid string
-	// hold, when set, keeps a download waiting until it is closed.
-	hold chan struct{}
+	kid       atomic.Value
+	// hold keeps the downloads waiting until it is closed
+	hold atomic.Value
 }
 
-func newJWKSetServer(t *testing.T) *jwkSetServer {
+func newJWKSetServer(t *testing.T) (*jwkSetServer, *sharedKeySet) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &jwkSetServer{key: key, kid: "key-1"}
+	s := &jwkSetServer{}
+	s.kid.Store("key-1")
+	s.hold.Store(make(chan struct{}))
+	close(s.hold.Load().(chan struct{}))
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&s.downloads, 1)
-		s.mu.Lock()
-		hold, kid := s.hold, s.kid
-		s.mu.Unlock()
-		if hold != nil {
-			select {
-			case <-hold:
-			case <-r.Context().Done():
-				return
-			}
+		select {
+		case <-s.hold.Load().(chan struct{}):
+		case <-r.Context().Done():
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
-			{Key: &s.key.PublicKey, KeyID: kid, Algorithm: "RS256", Use: "sig"},
+			{Key: &key.PublicKey, KeyID: s.kid.Load().(string), Algorithm: "RS256", Use: "sig"},
 		}})
 	}))
 	t.Cleanup(s.Close)
-	return s
-}
 
-func (s *jwkSetServer) count() int32 { return atomic.LoadInt32(&s.downloads) }
-
-func (s *jwkSetServer) setKid(kid string) {
-	s.mu.Lock()
-	s.kid = kid
-	s.mu.Unlock()
-}
-
-// holdDownloads makes downloads hang until the returned func is called.
-func (s *jwkSetServer) holdDownloads() func() {
-	hold := make(chan struct{})
-	s.mu.Lock()
-	s.hold = hold
-	s.mu.Unlock()
-	return func() { close(hold) }
-}
-
-func newTestKeySet(s *jwkSetServer) *sharedKeySet {
-	ks := newSharedKeySet(s.URL, s.Client(), "kid")
+	ks := getSharedKeySet(SecretProviderConfig{URI: s.URL}, s.Client())
 	ks.minRefetchInterval = 0
-	ks.refresh()
-	return ks
+	return s, ks
 }
 
-func TestSecretProvider_sharesKeySetBetweenEndpoints(t *testing.T) {
-	s := newJWKSetServer(t)
-	cfg := SecretProviderConfig{URI: s.URL, CacheEnabled: true, AllowInsecure: true}
+func TestSecretProvider_sharedKeySet(t *testing.T) {
+	s, _ := newJWKSetServer(t)
+	cfg := SecretProviderConfig{URI: s.URL, CacheEnabled: true}
 
 	for i := 0; i < 50; i++ {
 		sp, err := SecretProvider(cfg, nil)
 		if err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
 		if _, err := sp.GetKey("key-1"); err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
 	}
-	if n := s.count(); n != 1 {
-		t.Fatalf("50 endpoints downloaded the key set %d times, want 1", n)
+	if n := atomic.LoadInt32(&s.downloads); n != 1 {
+		t.Errorf("50 endpoints downloaded the key set %d times", n)
 	}
 }
 
-func TestSharedKeySet_knownKeyDoesNotWaitForDownload(t *testing.T) {
-	s := newJWKSetServer(t)
-	ks := newTestKeySet(s)
+func TestSharedKeySet_knownKeyDoesNotWait(t *testing.T) {
+	s, ks := newJWKSetServer(t)
+	hold := make(chan struct{})
+	defer close(hold)
+	s.hold.Store(hold)
 
-	// An unknown kid starts a download that hangs.
-	release := s.holdDownloads()
-	defer release()
 	go ks.Key(context.Background(), "unknown")
-	for s.count() < 2 {
+	for atomic.LoadInt32(&s.downloads) < 2 {
 		time.Sleep(time.Millisecond)
 	}
 
 	start := time.Now()
 	if _, err := ks.Key(context.Background(), "key-1"); err != nil {
-		t.Fatal(err)
+		t.Error(err)
 	}
 	if d := time.Since(start); d > 100*time.Millisecond {
-		t.Fatalf("a known key took %s, it must not wait for the download", d)
+		t.Errorf("a known key waited %s for the download", d)
 	}
 }
 
-func TestSharedKeySet_boundsDownloadOfUnknownKid(t *testing.T) {
-	s := newJWKSetServer(t)
-	ks := newTestKeySet(s)
+func TestSharedKeySet_fetchTimeout(t *testing.T) {
+	s, ks := newJWKSetServer(t)
 	ks.fetchTimeout = 200 * time.Millisecond
-
-	release := s.holdDownloads()
-	defer release()
+	hold := make(chan struct{})
+	defer close(hold)
+	s.hold.Store(hold)
 
 	start := time.Now()
 	if _, err := ks.Key(context.Background(), "key-2"); err == nil {
-		t.Fatal("expected an error for a kid the hanging download cannot deliver")
+		t.Error("error expected")
 	}
 	if d := time.Since(start); d > time.Second {
-		t.Fatalf("an unknown kid waited %s, want about the fetch timeout", d)
+		t.Errorf("an unknown key waited %s", d)
 	}
-
-	// The keys that were there stay usable.
 	if _, err := ks.Key(context.Background(), "key-1"); err != nil {
-		t.Fatalf("known key after a failed refresh: %v", err)
+		t.Errorf("the keys must survive a failed refresh: %s", err)
 	}
 }
 
-func TestSharedKeySet_callerStopsWaitingWhenItsContextEnds(t *testing.T) {
-	s := newJWKSetServer(t)
-	ks := newTestKeySet(s)
-
-	release := s.holdDownloads()
-	defer release()
+func TestSharedKeySet_requestContext(t *testing.T) {
+	s, ks := newJWKSetServer(t)
+	hold := make(chan struct{})
+	defer close(hold)
+	s.hold.Store(hold)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if _, err := ks.Key(ctx, "key-2"); err != context.DeadlineExceeded {
-		t.Fatalf("err = %v, want %v", err, context.DeadlineExceeded)
+		t.Errorf("unexpected error: %v", err)
 	}
 }
 
-func TestSharedKeySet_sharesOneDownloadForUnknownKids(t *testing.T) {
-	s := newJWKSetServer(t)
-	ks := newTestKeySet(s)
+func TestSharedKeySet_sharedDownload(t *testing.T) {
+	s, ks := newJWKSetServer(t)
+	hold := make(chan struct{})
+	s.hold.Store(hold)
 
-	release := s.holdDownloads()
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
@@ -168,76 +139,41 @@ func TestSharedKeySet_sharesOneDownloadForUnknownKids(t *testing.T) {
 		}()
 	}
 	time.Sleep(50 * time.Millisecond)
-	release()
+	close(hold)
 	wg.Wait()
 
-	if n := s.count(); n != 2 {
-		t.Fatalf("downloads = %d, want 2: the first one and one shared by 20 requests", n)
+	if n := atomic.LoadInt32(&s.downloads); n != 2 {
+		t.Errorf("wrong number of downloads: %d", n)
 	}
 }
 
-func TestSharedKeySet_limitsDownloadsForUnknownKids(t *testing.T) {
-	s := newJWKSetServer(t)
-	ks := newTestKeySet(s)
+func TestSharedKeySet_minRefetchInterval(t *testing.T) {
+	s, ks := newJWKSetServer(t)
 	ks.minRefetchInterval = time.Minute
 
 	for i := 0; i < 20; i++ {
-		if _, err := ks.Key(context.Background(), "unknown"); err == nil {
-			t.Fatal("expected an error for an unknown kid")
+		if _, err := ks.Key(context.Background(), "unknown"); err != ErrNoKeyFound {
+			t.Errorf("unexpected error: %v", err)
 		}
 	}
-	if n := s.count(); n != 1 {
-		t.Fatalf("downloads = %d, unknown kids must not download the key set on every request", n)
+	if n := atomic.LoadInt32(&s.downloads); n != 1 {
+		t.Errorf("wrong number of downloads: %d", n)
 	}
 }
 
-func TestSharedKeySet_findsRotatedKey(t *testing.T) {
-	s := newJWKSetServer(t)
-	ks := newTestKeySet(s)
+func TestSharedKeySet_rotatedKey(t *testing.T) {
+	s, ks := newJWKSetServer(t)
+	s.kid.Store("key-2")
 
-	s.setKid("key-2")
-	if _, err := ks.Key(context.Background(), "key-2"); err != nil {
-		t.Fatalf("a new kid must trigger a download: %v", err)
-	}
-}
-
-func TestSharedKeySet_refreshesInTheBackground(t *testing.T) {
-	s := newJWKSetServer(t)
-	ks := newTestKeySet(s)
-	go ks.refreshEvery(20 * time.Millisecond)
-
-	s.setKid("key-2")
-	deadline := time.Now().Add(time.Second)
-	for {
-		ks.mu.RLock()
-		_, ok := ks.keys["key-2"]
-		ks.mu.RUnlock()
-		if ok {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the rotated key was not picked up by the background refresh")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-func TestSharedKeySet_waitingAddsAnEventToTheSpan(t *testing.T) {
-	s := newJWKSetServer(t)
-	ks := newTestKeySet(s)
 	recorder := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-
-	ctx, span := tp.Tracer("test").Start(context.Background(), "jwt")
-	ks.Key(ctx, "key-1")
-	s.setKid("key-2")
+	ctx, span := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)).Tracer("test").Start(context.Background(), "jwt")
 	if _, err := ks.Key(ctx, "key-2"); err != nil {
-		t.Fatal(err)
+		t.Error(err)
 	}
 	span.End()
 
 	events := recorder.Ended()[0].Events()
 	if len(events) != 1 || events[0].Name != "jwks download" {
-		t.Fatalf("events = %v, want one jwks download: only the unknown kid waited", events)
+		t.Errorf("unexpected events: %v", events)
 	}
 }

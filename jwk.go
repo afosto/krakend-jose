@@ -54,9 +54,7 @@ func SecretProvider(cfg SecretProviderConfig, te auth0.RequestTokenExtractor) (*
 		return newLocalSecretProvider(opts, cfg, te)
 	}
 
-	// Every endpoint with the same JWK set shares its keys, which are refreshed in
-	// the background, so a request does not download the set unless its key id is
-	// unknown.
+	// the keys are shared by all the endpoints using the same JWK set
 	client := NewJWKClientWithCache(opts, te, nil)
 	client.keySet = getSharedKeySet(cfg, opts.Client)
 	return client, nil
@@ -162,9 +160,6 @@ func newJWKClientOptions(cfg SecretProviderConfig) (JWKClientOptions, error) {
 			URI: cfg.URI,
 			Client: &http.Client{
 				Transport: transport,
-				// Also bounds the downloads of a key set without cache, which do not
-				// go through sharedKeySet.
-				Timeout: jwkFetchTimeout,
 			},
 		},
 		KeyIdentifyStrategy: cfg.KeyIdentifyStrategy,
