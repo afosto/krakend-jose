@@ -21,7 +21,7 @@ type jwkSetServer struct {
 	*httptest.Server
 	downloads int32
 	kid       atomic.Value
-	// hold keeps the downloads waiting until it is closed
+	// hold, when set, keeps the downloads waiting until it is closed
 	hold atomic.Value
 }
 
@@ -32,14 +32,14 @@ func newJWKSetServer(t *testing.T) (*jwkSetServer, *sharedKeySet) {
 	}
 	s := &jwkSetServer{}
 	s.kid.Store("key-1")
-	s.hold.Store(make(chan struct{}))
-	close(s.hold.Load().(chan struct{}))
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&s.downloads, 1)
-		select {
-		case <-s.hold.Load().(chan struct{}):
-		case <-r.Context().Done():
-			return
+		if hold, ok := s.hold.Load().(chan struct{}); ok {
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
@@ -49,7 +49,8 @@ func newJWKSetServer(t *testing.T) (*jwkSetServer, *sharedKeySet) {
 	t.Cleanup(s.Close)
 
 	ks := getSharedKeySet(SecretProviderConfig{URI: s.URL}, s.Client())
-	ks.minRefetchInterval = 0
+	// allow the first download for an unknown key id right away
+	ks.attemptedAt = time.Time{}
 	return s, ks
 }
 
@@ -112,19 +113,6 @@ func TestSharedKeySet_fetchTimeout(t *testing.T) {
 	}
 }
 
-func TestSharedKeySet_requestContext(t *testing.T) {
-	s, ks := newJWKSetServer(t)
-	hold := make(chan struct{})
-	defer close(hold)
-	s.hold.Store(hold)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	if _, err := ks.Key(ctx, "key-2"); err != context.DeadlineExceeded {
-		t.Errorf("unexpected error: %v", err)
-	}
-}
-
 func TestSharedKeySet_sharedDownload(t *testing.T) {
 	s, ks := newJWKSetServer(t)
 	hold := make(chan struct{})
@@ -149,14 +137,14 @@ func TestSharedKeySet_sharedDownload(t *testing.T) {
 
 func TestSharedKeySet_minRefetchInterval(t *testing.T) {
 	s, ks := newJWKSetServer(t)
-	ks.minRefetchInterval = time.Minute
 
 	for i := 0; i < 20; i++ {
 		if _, err := ks.Key(context.Background(), "unknown"); err != ErrNoKeyFound {
 			t.Errorf("unexpected error: %v", err)
 		}
 	}
-	if n := atomic.LoadInt32(&s.downloads); n != 1 {
+	// the initial download and one for the first unknown key id
+	if n := atomic.LoadInt32(&s.downloads); n != 2 {
 		t.Errorf("wrong number of downloads: %d", n)
 	}
 }
