@@ -14,7 +14,16 @@ import (
 	"github.com/luraproject/lura/v2/logging"
 	"github.com/luraproject/lura/v2/proxy"
 	ginlura "github.com/luraproject/lura/v2/router/gin"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 	"gopkg.in/square/go-jose.v2/jwt"
+)
+
+const (
+	// parentSpanKey is the gin context key of the request span set by krakend-opentelemetry
+	parentSpanKey = "opentelemetry-request-span"
+	// StatusClientClosedRequest is the status for a client that went away before the response
+	StatusClientClosedRequest = 499
 )
 
 func HandlerFactory(hf ginlura.HandlerFactory, logger logging.Logger, rejecterF krakendjose.RejecterFactory) ginlura.HandlerFactory {
@@ -31,7 +40,7 @@ func TokenSigner(hf ginlura.HandlerFactory, logger logging.Logger) ginlura.Handl
 		}
 		if err != nil {
 			logger.Error(logPrefix, "Unable to create the signer:", err.Error())
-			return hf(cfg, prxy)
+			return erroredHandler
 		}
 
 		logger.Debug(logPrefix, "Signer enabled")
@@ -84,12 +93,13 @@ func TokenSignatureValidator(hf ginlura.HandlerFactory, logger logging.Logger, r
 		}
 		if err != nil {
 			logger.Warning(logPrefix, "Unable to parse the configuration:", err.Error())
-			return handler
+			return erroredHandler
 		}
 
 		validator, err := krakendjose.NewValidator(scfg, FromCookie)
 		if err != nil {
 			logger.Fatal(logPrefix, "Unable to create the validator:", err.Error())
+			return erroredHandler
 		}
 
 		var aclCheck func(string, map[string]interface{}, []string) bool
@@ -124,23 +134,33 @@ func TokenSignatureValidator(hf ginlura.HandlerFactory, logger logging.Logger, r
 		}
 
 		paramExtractor := extractRequiredJWTClaims(cfg)
+		tracer := otel.Tracer("github.com/krakendio/krakend-jose/v2/gin")
 
 		return func(c *gin.Context) {
-			token, err := validator.ValidateRequest(c.Request)
+			ctx := c.Request.Context()
+			if parent, ok := c.Value(parentSpanKey).(trace.Span); ok {
+				ctx = trace.ContextWithSpan(ctx, parent)
+			}
+			ctx, span := tracer.Start(ctx, "jwt - "+cfg.Endpoint)
+			req := c.Request.WithContext(ctx)
+
+			token, err := validator.ValidateRequest(req)
 			if err != nil {
 				if scfg.OperationDebug {
 					logger.Error(logPrefix, "Unable to validate the token:", err.Error())
 				}
+				span.End()
 				c.AbortWithStatus(http.StatusUnauthorized)
 				return
 			}
 
 			claims := map[string]interface{}{}
-			err = validator.Claims(c.Request, token, &claims)
+			err = validator.Claims(req, token, &claims)
 			if err != nil {
 				if scfg.OperationDebug {
 					logger.Error(logPrefix, "Token sent by client is invalid:", err.Error())
 				}
+				span.End()
 				c.AbortWithStatus(http.StatusUnauthorized)
 				return
 			}
@@ -149,6 +169,7 @@ func TokenSignatureValidator(hf ginlura.HandlerFactory, logger logging.Logger, r
 				if scfg.OperationDebug {
 					logger.Error(logPrefix, "Token sent by client rejected")
 				}
+				span.End()
 				c.AbortWithStatus(http.StatusUnauthorized)
 				return
 			}
@@ -157,6 +178,7 @@ func TokenSignatureValidator(hf ginlura.HandlerFactory, logger logging.Logger, r
 				if scfg.OperationDebug {
 					logger.Error(logPrefix, "Token sent by client does not have sufficient roles")
 				}
+				span.End()
 				c.AbortWithStatus(http.StatusForbidden)
 				return
 			}
@@ -165,9 +187,21 @@ func TokenSignatureValidator(hf ginlura.HandlerFactory, logger logging.Logger, r
 				if scfg.OperationDebug {
 					logger.Error(logPrefix, "Token sent by client does not have the required scopes")
 				}
+				span.End()
 				c.AbortWithStatus(http.StatusForbidden)
 				return
 			}
+
+			// lura does not stop a request whose client went away, so it would still reach the backend
+			if err := c.Request.Context().Err(); err != nil {
+				if scfg.OperationDebug {
+					logger.Error(logPrefix, "Client went away:", err.Error())
+				}
+				span.End()
+				c.AbortWithStatus(StatusClientClosedRequest)
+				return
+			}
+			span.End()
 
 			propagateHeaders(cfg, scfg.PropagateClaimsToHeader, claims, c, logger)
 
@@ -176,6 +210,10 @@ func TokenSignatureValidator(hf ginlura.HandlerFactory, logger logging.Logger, r
 			handler(c)
 		}
 	}
+}
+
+func erroredHandler(c *gin.Context) {
+	c.AbortWithStatus(http.StatusUnauthorized)
 }
 
 func propagateHeaders(cfg *config.EndpointConfig, propagationCfg [][]string, claims map[string]interface{}, c *gin.Context, logger logging.Logger) {

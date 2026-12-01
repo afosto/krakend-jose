@@ -54,22 +54,9 @@ func SecretProvider(cfg SecretProviderConfig, te auth0.RequestTokenExtractor) (*
 		return newLocalSecretProvider(opts, cfg, te)
 	}
 
-	var cacheDuration time.Duration
-	cacheDuration = time.Duration(cfg.CacheDuration) * time.Second
-	// Set default duration to 15 minute
-	if cacheDuration == 0 {
-		cacheDuration = 15 * time.Minute
-	}
-
-	client := NewJWKClientWithCache(
-		opts,
-		te,
-		NewMemoryKeyCacher(cacheDuration, auth0.MaxCacheSizeNoCheck, opts.KeyIdentifyStrategy),
-	)
-
-	// request an unexistent key in order to cache all the actual ones
-	client.GetKey("unknown")
-
+	// the keys are shared by all the endpoints using the same JWK set
+	client := NewJWKClientWithCache(opts, te, nil)
+	client.keySet = getSharedKeySet(cfg, opts.Client)
 	return client, nil
 }
 

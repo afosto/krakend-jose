@@ -1,9 +1,11 @@
 package jose
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/auth0-community/go-auth0"
+	jose "gopkg.in/square/go-jose.v2"
 	"gopkg.in/square/go-jose.v2/jwt"
 )
 
@@ -63,6 +65,8 @@ type JWKClient struct {
 	*auth0.JWKClient
 	extractor     auth0.RequestTokenExtractor
 	tokenIDGetter TokenIDGetter
+	// keySet replaces the key cacher of the embedded client when set
+	keySet *sharedKeySet
 }
 
 // NewJWKClientWithCache creates a new JWKClient instance from the provided options and custom extractor and keycacher.
@@ -87,5 +91,16 @@ func (j *JWKClient) GetSecret(r *http.Request) (interface{}, error) {
 		return nil, auth0.ErrNoJWTHeaders
 	}
 	keyID := j.tokenIDGetter.Get(token)
-	return j.GetKey(keyID)
+	if j.keySet != nil {
+		return j.keySet.Key(r.Context(), keyID)
+	}
+	return j.JWKClient.GetKey(keyID)
+}
+
+// GetKey returns the key associated with the provided ID.
+func (j *JWKClient) GetKey(ID string) (jose.JSONWebKey, error) {
+	if j.keySet != nil {
+		return j.keySet.Key(context.Background(), ID)
+	}
+	return j.JWKClient.GetKey(ID)
 }
