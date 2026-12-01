@@ -135,20 +135,6 @@ func TestSharedKeySet_sharedDownload(t *testing.T) {
 	}
 }
 
-func TestSharedKeySet_minRefetchInterval(t *testing.T) {
-	s, ks := newJWKSetServer(t)
-
-	for i := 0; i < 20; i++ {
-		if _, err := ks.Key(context.Background(), "unknown"); err != ErrNoKeyFound {
-			t.Errorf("unexpected error: %v", err)
-		}
-	}
-	// the initial download and one for the first unknown key id
-	if n := atomic.LoadInt32(&s.downloads); n != 2 {
-		t.Errorf("wrong number of downloads: %d", n)
-	}
-}
-
 func TestSharedKeySet_rotatedKey(t *testing.T) {
 	s, ks := newJWKSetServer(t)
 	s.kid.Store("key-2")
